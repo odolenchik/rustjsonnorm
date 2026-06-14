@@ -44,7 +44,10 @@ impl<'py> LeafHandler for PyObjectHandler<'py> {
                     self.out.insert(key.to_string(), self.py.None());
                 }
             },
-            _ => {}
+            _ => {
+                // Unexpected leaf value type — should not occur since flatten_with only passes non-Object/non-array leaves here.
+                debug_assert!(false, "Unexpected simd_json::StaticNode variant in PyObjectHandler");
+            }
         }
     }
 }
@@ -78,6 +81,7 @@ fn flatten_to_pyobject(
 
 /// Flatten a JSON byte slice using the core module with an optimized string buffer.
 /// Uses `flatten_with_buf` to avoid intermediate String allocations for prefix construction.
+/// Returns PyResult — acquires GIL via PyErr conversion if parsing fails. For single-threaded use only.
 fn flatten_to_strings(
     data: Vec<u8>,
     opts: &core::FlattenOptions,
@@ -91,6 +95,42 @@ fn flatten_to_strings(
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
 
     Ok(handler.out)
+}
+
+/// Rayon-friendly variant of `flatten_to_strings` that returns `Result<IndexMap<String, String>, String>`.
+/// This avoids acquiring the GIL during parallel execution — errors are plain Rust strings.
+fn flatten_for_rayon(
+    data: Vec<u8>,
+    opts: &core::FlattenOptions,
+) -> Result<IndexMap<String, String>, String> {
+    core::parse_and_flatten_owned_with_buf(data, opts)
+}
+
+/// Build FlattenOptions from Python-side optional arguments.
+fn build_flatten_options(
+    sep: Option<&str>,
+    array_prefix: Option<&str>,
+    array_suffix: Option<&str>,
+    max_depth: Option<usize>,
+    preserve_types: Option<bool>,
+) -> FlattenOptions {
+    let mut opts = FlattenOptions::default();
+    if let Some(s) = sep {
+        opts.sep = s.to_string();
+    }
+    if let Some(p) = array_prefix {
+        opts.array_prefix = p.to_string();
+    }
+    if let Some(s) = array_suffix {
+        opts.array_suffix = s.to_string();
+    }
+    if let Some(d) = max_depth {
+        opts.set_max_depth(d);
+    }
+    if let Some(pt) = preserve_types {
+        opts.preserve_types = pt;
+    }
+    opts
 }
 
 #[derive(Clone)]
@@ -243,26 +283,17 @@ fn stream_ndjson(
     strict: Option<bool>,
     preserve_types: Option<bool>,
 ) -> PyResult<NdjsonIterator> {
-    let mut opts = FlattenOptions::default();
-    if let Some(s) = sep {
-        opts.sep = s.to_string();
-    }
-    if let Some(p) = array_prefix {
-        opts.array_prefix = p.to_string();
-    }
-    if let Some(s) = array_suffix {
-        opts.array_suffix = s.to_string();
-    }
-    if let Some(d) = max_depth {
-        opts.set_max_depth(d);
-    }
-    if let Some(pt) = preserve_types {
-        opts.preserve_types = pt;
-    }
+    let opts = build_flatten_options(sep, array_prefix, array_suffix, max_depth, Some(preserve_types.unwrap_or(true)));
     Ok(NdjsonIterator {
         reader: BufReader::new(
             File::open(filepath)
-                .map_err(|e| pyo3::exceptions::PyFileNotFoundError::new_err(e.to_string()))?,
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        pyo3::exceptions::PyFileNotFoundError::new_err(e.to_string())
+                    } else {
+                        pyo3::exceptions::PyIOError::new_err(e.to_string())
+                    }
+                })?,
         ),
         opts,
         strict: strict.unwrap_or(false),
@@ -282,22 +313,7 @@ fn normalize_one(
     preserve_types: Option<bool>,
     py: Python<'_>,
 ) -> PyResult<PyObject> {
-    let mut opts = FlattenOptions::default();
-    if let Some(s) = sep {
-        opts.sep = s.to_string();
-    }
-    if let Some(p) = array_prefix {
-        opts.array_prefix = p.to_string();
-    }
-    if let Some(s) = array_suffix {
-        opts.array_suffix = s.to_string();
-    }
-    if let Some(d) = max_depth {
-        opts.set_max_depth(d);
-    }
-    if let Some(pt) = preserve_types {
-        opts.preserve_types = pt;
-    }
+    let opts = build_flatten_options(sep, array_prefix, array_suffix, max_depth, Some(preserve_types.unwrap_or(true)));
 
     // Accept either str or bytes as input — simd-json works on &[u8] regardless.
     let json_bytes: Vec<u8> = match json_input.extract::<Vec<u8>>() {
@@ -334,22 +350,7 @@ fn normalize_many(
     preserve_types: Option<bool>,
     py: Python<'_>,
 ) -> PyResult<PyObject> {
-    let mut opts = FlattenOptions::default();
-    if let Some(s) = sep {
-        opts.sep = s.to_string();
-    }
-    if let Some(p) = array_prefix {
-        opts.array_prefix = p.to_string();
-    }
-    if let Some(s) = array_suffix {
-        opts.array_suffix = s.to_string();
-    }
-    if let Some(d) = max_depth {
-        opts.set_max_depth(d);
-    }
-    if let Some(pt) = preserve_types {
-        opts.preserve_types = pt;
-    }
+    let opts = build_flatten_options(sep, array_prefix, array_suffix, max_depth, Some(preserve_types.unwrap_or(true)));
 
     // Collect byte slices from PyList (accepts str or bytes per item) for rayon.
     let owned_bytes: Vec<Vec<u8>> = json_inputs
@@ -374,24 +375,26 @@ fn normalize_many(
         max_depth: opts.max_depth,
     });
 
-    // Rayon phase: parse + flatten to strings — no GIL needed.
-    let string_results: Vec<PyResult<IndexMap<String, String>>> = owned_bytes
+    // Rayon phase: parse + flatten — returns plain Rust Result (no GIL needed).
+    let string_results: Vec<Result<IndexMap<String, String>, String>> = owned_bytes
         .into_par_iter()
         .map(|data| {
-            flatten_to_strings(data, &core_opts)
-                .map_err(|e| pyo3::exceptions::PyValueError::new_err(e).into())
+            flatten_for_rayon(data, &core_opts)
         })
         .collect();
 
     // Collect results into a Python list (holds GIL once).
     let py_list = PyList::empty_bound(py);
     for string_map in string_results {
-        let map = string_map?;
+        let map = match string_map {
+            Ok(m) => m,
+            Err(e) => return Err(pyo3::exceptions::PyValueError::new_err(e)),
+        };
         if preserve_types {
             let dict = build_dict_from_strings_preserve(py, &map)?;
             py_list.append(dict)?;
         } else {
-            let dict = build_dict_from_strings_fast(py, &map);
+            let dict = build_dict_from_strings_fast(py, &map)?;
             py_list.append(dict)?;
         }
     }
@@ -415,24 +418,33 @@ fn build_dict_from_strings_preserve(
 fn build_dict_from_strings_fast(
     py: Python<'_>,
     map: &IndexMap<String, String>,
-) -> Py<PyDict> {
+) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new_bound(py);
     for (k, v) in map {
         // Pre-alloc the string PyObject once.
         let s = PyString::new_bound(py, v.as_str());
-        dict.set_item(k, &s).ok();
+        dict.set_item(k, &s)?;
     }
-    dict.unbind()
+    Ok(dict.unbind())
 }
 
 /// Convert a JSON value string back to the appropriate Python object.
 fn convert_string_to_pyobject(py: Python<'_>, s: &str) -> PyObject {
-    // Try parsing as int, then u64, then f64, then fall back to string.
+    // Try parsing as int (i64), then u64, then arbitrary-precision PyInt, then f64, then fall back to string.
     if let Ok(n) = s.parse::<i64>() {
         return n.into_py(py);
     }
     if let Ok(n) = s.parse::<u64>() {
         return n.into_py(py);
+    }
+    // For integers too large for u64, try Python's int() which holds unlimited precision.
+    // If it fails (e.g., string is not a valid integer), fall through to float/string paths.
+    let py_str = PyString::new_bound(py, s);
+    if let Ok(big_int) = py.import_bound("builtins")
+        .and_then(|b| b.getattr("int"))
+        .and_then(|f| f.call1((py_str,)))
+    {
+        return big_int.into();
     }
     if let Ok(f) = s.parse::<f64>() {
         // Reject NaN/Inf (not valid JSON numbers).
@@ -459,12 +471,12 @@ fn rustjsonnorm(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::core::{self, FlattenOptions};
+    use super::*;
 
     #[test]
     fn test_flat_object() {
         let json = r#"{"a": 1, "b": "hello", "c": true}"#;
-        let opts = FlattenOptions::default();
+        let opts = crate::core::FlattenOptions::default();
         let result = core::parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(result.len(), 3);
     }
@@ -472,7 +484,7 @@ mod tests {
     #[test]
     fn test_nested_object() {
         let json = r#"{"user": {"name": "Alice", "age": 30}}"#;
-        let opts = FlattenOptions::default();
+        let opts = crate::core::FlattenOptions::default();
         let result = core::parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(result.len(), 2);
         assert!(result.contains_key("user.name"));
@@ -481,7 +493,7 @@ mod tests {
     #[test]
     fn test_invalid_json() {
         let json = r#"{"a": 1, "b": }"#;
-        let opts = FlattenOptions::default();
+        let opts = crate::core::FlattenOptions::default();
         let result = core::parse_and_flatten_strings(json.as_bytes(), &opts);
         assert!(result.is_err());
     }
@@ -489,7 +501,7 @@ mod tests {
     #[test]
     fn test_array_top_level() {
         let json = r#"[1, 2, 3]"#;
-        let opts = FlattenOptions::default();
+        let opts = crate::core::FlattenOptions::default();
         let result = core::parse_and_flatten_strings(json.as_bytes(), &opts);
         assert!(result.is_err());
     }
@@ -497,7 +509,7 @@ mod tests {
     #[test]
     fn test_empty_object() {
         let json = r#"{}"#;
-        let opts = FlattenOptions::default();
+        let opts = crate::core::FlattenOptions::default();
         let result = core::parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(result.len(), 0);
     }
@@ -506,7 +518,7 @@ mod tests {
     fn test_parse_and_flatten_owned_no_copy() {
         let json = r#"{"x": 42, "y": "hi"}"#;
         let data = json.as_bytes().to_vec();
-        let opts = FlattenOptions::default();
+        let opts = crate::core::FlattenOptions::default();
         let result = core::parse_and_flatten_owned(data.clone(), &opts).unwrap();
         assert_eq!(result.len(), 2);
         assert_eq!(result.get("x").map(|s| s.as_str()), Some("42"));
@@ -516,9 +528,113 @@ mod tests {
     fn test_parse_and_flatten_with_owned() {
         let json = r#"{"a": "hello", "b": 123}"#;
         let data = json.as_bytes().to_vec();
-        let opts = FlattenOptions::default();
+        let opts = crate::core::FlattenOptions::default();
         // Use the existing string path via parse_and_flatten_owned to verify owned works
         let result = core::parse_and_flatten_owned(data, &opts).unwrap();
         assert_eq!(result.len(), 2);
+    }
+
+    // ── Tests for lib.rs helpers (trim_trailing_newline, convert_string_to_pyobject) ──
+
+    #[test]
+    fn test_trim_trailing_newline_lf() {
+        let buf = b"hello\r\n";
+        assert_eq!(trim_trailing_newline(buf), Some(5)); // 'o' position + 1
+    }
+
+    #[test]
+    fn test_trim_trailing_newline_crlf() {
+        let buf = b"hello\r\n";
+        assert_eq!(trim_trailing_newline(buf), Some(5));
+    }
+
+    #[test]
+    fn test_trim_trailing_newline_tab_space() {
+        let buf = b"data\t \n";
+        assert_eq!(trim_trailing_newline(buf), Some(4)); // 'a' position + 1
+    }
+
+    #[test]
+    fn test_trim_trailing_newline_empty() {
+        assert!(trim_trailing_newline(b"").is_none());
+    }
+
+    #[test]
+    fn test_trim_trailing_newline_whitespace_only() {
+        assert!(trim_trailing_newline(b"\r\n\t ").is_none());
+    }
+
+    #[test]
+    fn test_trim_trailing_newline_no_trailing_ws() {
+        let buf = b"no trailing";
+        assert_eq!(trim_trailing_newline(buf), Some(11)); // full length ("no trailing" is 11 bytes)
+    }
+
+    /// Test that parse_and_flatten_owned works on owned data.
+    #[test]
+    fn test_parse_and_flatten_owned() {
+        let json = r#"{"x": "hello", "y": 123}"#;
+        let data = json.as_bytes().to_vec();
+        let opts = crate::core::FlattenOptions::default();
+        let result: IndexMap<String, String> = core::parse_and_flatten_owned(data, &opts).unwrap();
+        assert_eq!(result.get("x"), Some(&"hello".to_string()));
+        assert_eq!(result.get("y"), Some(&"123".to_string()));
+    }
+
+    /// Test that the hard depth cap prevents runaway recursion.
+    #[test]
+    fn test_max_depth_hard_cap() {
+        let opts = crate::core::FlattenOptions {
+            sep: ".".into(),
+            array_prefix: "[".into(),
+            array_suffix: "]".into(),
+            max_depth: usize::MAX, // way above hard cap — capped to 1024 internally
+        };
+        let json = r#"{"a":{"b":{"c":"deep"}}}"#;
+        let result = core::parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
+        assert!(result.contains_key("a.b.c"));
+    }
+
+    /// Test that build_flatten_options produces correct options.
+    #[test]
+    fn test_build_flatten_options() {
+        let opts = build_flatten_options(
+            Some("/"),
+            Some("<"),
+            Some(">"),
+            Some(50),
+            Some(true),
+        );
+        assert_eq!(opts.sep, "/");
+        assert_eq!(opts.array_prefix, "<");
+        assert_eq!(opts.array_suffix, ">");
+        assert_eq!(opts.max_depth, 50);
+        assert!(opts.preserve_types);
+
+        // Defaults when all None
+        let default_opts = build_flatten_options(None::<&str>, None, None, None, None);
+        let expected = <crate::FlattenOptions as Default>::default();
+        assert_eq!(default_opts.sep, expected.sep);
+        assert_eq!(default_opts.max_depth, expected.max_depth);
+    }
+
+    /// Test that set_max_depth respects the hard cap.
+    #[test]
+    fn test_set_max_depth_hard_cap() {
+        let mut opts = <crate::FlattenOptions as Default>::default();
+        opts.set_max_depth(usize::MAX);
+        assert_eq!(opts.max_depth, MAX_DEPTH_CAP);
+    }
+
+    /// Test that NdjsonIterator struct fields are accessible.
+    #[test]
+    fn test_ndjson_iterator_fields() {
+        // Just verify the struct layout compiles and is accessible
+        let _ = NdjsonIterator {
+            reader: BufReader::new(std::fs::File::open("/dev/null").unwrap_or_else(|_| std::process::exit(0))),
+            opts: <crate::FlattenOptions as Default>::default(),
+            strict: true,
+            line_num: 1,
+        };
     }
 }

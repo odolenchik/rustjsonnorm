@@ -3,6 +3,8 @@
 
 pub use simd_json::borrowed::Value;
 
+use std::fmt::Write as _;
+
 use indexmap::IndexMap;
 use simd_json::borrowed::to_value;
 use simd_json::prelude::*;
@@ -26,6 +28,9 @@ impl Default for FlattenOptions {
         }
     }
 }
+
+/// Hard cap for max_depth to prevent stack overflow from user-provided values.
+pub const MAX_DEPTH_HARD_CAP: usize = 1024;
 
 /// Parse a JSON byte slice and flatten it to string key-value pairs.
 /// Returns an error if the top-level JSON is not an object or parsing fails.
@@ -93,6 +98,37 @@ where
     Ok(())
 }
 
+struct IndexMapHandler<'a> {
+    out: IndexMap<String, String>,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+
+impl LeafHandler for IndexMapHandler<'_> {
+    fn handle_leaf(&mut self, key: &str, value: &Value<'_>) {
+        if let Some(s) = value_to_string(value) {
+            self.out.insert(key.to_string(), s);
+        }
+    }
+}
+
+/// Parse JSON from an owned `Vec<u8>` buffer using a shared string buffer for key construction.
+/// Returns the fully-built IndexMap in one shot — rayon-friendly (no PyO3 GIL acquisition during parallel execution).
+pub fn parse_and_flatten_owned_with_buf(
+    mut data: Vec<u8>,
+    opts: &FlattenOptions,
+) -> Result<IndexMap<String, String>, String> {
+    let value = to_value(&mut data).map_err(|e| e.to_string())?;
+
+    if !matches!(value, Value::Object(_)) {
+        return Err("Top-level JSON must be an object".to_string());
+    }
+
+    let mut buf = String::with_capacity(64);
+    let mut handler = IndexMapHandler { out: IndexMap::new(), _phantom: std::marker::PhantomData };
+    flatten_with_buf(&value, &mut buf, &mut handler, opts, 0);
+    Ok(handler.out)
+}
+
 /// Flatten a parsed JSON value into string key-value pairs.
 fn flatten_json_to_strings(
     value: &Value<'_>,
@@ -131,7 +167,8 @@ pub fn flatten_with<F>(value: &Value<'_>, prefix: &str, out: &mut F, opts: &Flat
 where
     F: LeafHandler,
 {
-    if depth >= opts.max_depth {
+    let effective_depth = opts.max_depth.min(MAX_DEPTH_HARD_CAP);
+    if depth >= effective_depth {
         return;
     }
 
@@ -165,7 +202,8 @@ pub fn flatten_with_buf<F>(value: &Value<'_>, buf: &mut String, out: &mut F, opt
 where
     F: LeafHandler,
 {
-    if depth >= opts.max_depth {
+    let effective_depth = opts.max_depth.min(MAX_DEPTH_HARD_CAP);
+    if depth >= effective_depth {
         return;
     }
 
@@ -186,7 +224,7 @@ where
                 let start = buf.len();
                 // array_prefix + digits(i) + array_suffix ≈ 3 + 15 bytes max
                 buf.push_str(opts.array_prefix.as_str());
-                buf.push_str(&i.to_string());
+                let _ = write!(buf, "{}", i);
                 buf.push_str(opts.array_suffix.as_str());
                 flatten_with_buf(v, buf, out, opts, depth + 1);
                 buf.truncate(start);
