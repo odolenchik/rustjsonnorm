@@ -6,8 +6,7 @@ pub mod core;
 
 pub use crate::core::LeafHandler;
 
-use crate::core::JsonScalar;
-
+use indexmap::IndexMap;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PyString};
 use rayon::prelude::*;
@@ -18,7 +17,7 @@ use std::sync::Arc;
 /// Leaf handler that collects (key, PyObject) pairs for type-preserving mode.
 struct PyObjectHandler<'py> {
     py: Python<'py>,
-    out: Vec<(String, PyObject)>,
+    out: IndexMap<String, PyObject>,
 }
 
 impl<'py> LeafHandler for PyObjectHandler<'py> {
@@ -26,23 +25,23 @@ impl<'py> LeafHandler for PyObjectHandler<'py> {
         // Re-export Value variants for matching — core::Value is the same as simd_json::borrowed::Value.
         match value {
             core::Value::String(s) => {
-                self.out.push((key.to_string(), PyString::new_bound(self.py, s).into()));
+                self.out.insert(key.to_string(), PyString::new_bound(self.py, s).into());
             }
             core::Value::Static(node) => match node {
                 simd_json::StaticNode::Bool(b) => {
-                    self.out.push((key.to_string(), (*b).into_py(self.py)));
+                    self.out.insert(key.to_string(), (*b).into_py(self.py));
                 }
                 simd_json::StaticNode::I64(n) => {
-                    self.out.push((key.to_string(), (*n).into_py(self.py)));
+                    self.out.insert(key.to_string(), (*n).into_py(self.py));
                 }
                 simd_json::StaticNode::U64(n) => {
-                    self.out.push((key.to_string(), (*n).into_py(self.py)));
+                    self.out.insert(key.to_string(), (*n).into_py(self.py));
                 }
                 simd_json::StaticNode::F64(n) => {
-                    self.out.push((key.to_string(), (*n).into_py(self.py)));
+                    self.out.insert(key.to_string(), (*n).into_py(self.py));
                 }
                 simd_json::StaticNode::Null => {
-                    self.out.push((key.to_string(), self.py.None()));
+                    self.out.insert(key.to_string(), self.py.None());
                 }
             },
             _ => {
@@ -55,24 +54,24 @@ impl<'py> LeafHandler for PyObjectHandler<'py> {
 
 /// Leaf handler that collects (key, String) pairs for string-only mode.
 struct StringHandler {
-    out: Vec<(String, String)>,
+    out: IndexMap<String, String>,
 }
 
 impl LeafHandler for StringHandler {
     fn handle_leaf(&mut self, key: &str, value: &core::Value<'_>) {
         if let Some(s) = core::value_to_string(value) {
-            self.out.push((key.to_string(), s));
+            self.out.insert(key.to_string(), s);
         }
     }
 }
 
-/// Flatten a JSON byte slice using the core module, returning `Vec<(String, PyObject)>`.
+/// Flatten a JSON byte slice using the core module, returning `IndexMap<String, PyObject>`.
 fn flatten_to_pyobject(
     data: Vec<u8>,
     opts: &core::FlattenOptions,
     py: Python<'_>,
-) -> PyResult<Vec<(String, PyObject)>> {
-    let mut handler = crate::PyObjectHandler { py, out: Vec::new() };
+) -> PyResult<IndexMap<String, PyObject>> {
+    let mut handler = crate::PyObjectHandler { py, out: IndexMap::new() };
 
     core::parse_and_flatten_with(data, opts, &mut handler)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
@@ -86,10 +85,10 @@ fn flatten_to_pyobject(
 fn flatten_to_strings(
     data: Vec<u8>,
     opts: &core::FlattenOptions,
-) -> PyResult<Vec<(String, String)>> {
+) -> PyResult<IndexMap<String, String>> {
     let mut buf = String::with_capacity(64); // small initial capacity to avoid first alloc
     let mut handler = crate::StringHandler {
-        out: Vec::new(),
+        out: IndexMap::new(),
     };
 
     core::parse_and_flatten_with_buf(data, opts, &mut buf, &mut handler)
@@ -98,39 +97,13 @@ fn flatten_to_strings(
     Ok(handler.out)
 }
 
-/// Rayon-friendly variant of `flatten_to_strings` that returns `Result<Vec<(String, String)>, String>`.
+/// Rayon-friendly variant of `flatten_to_strings` that returns `Result<IndexMap<String, String>, String>`.
 /// This avoids acquiring the GIL during parallel execution — errors are plain Rust strings.
 fn flatten_for_rayon(
     data: Vec<u8>,
     opts: &core::FlattenOptions,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<IndexMap<String, String>, String> {
     core::parse_and_flatten_owned_with_buf(data, opts)
-}
-
-/// Rayon-friendly variant that collects `Vec<(String, JsonScalar)>` for the preserve_types path.
-/// No GIL needed — raw Rust types only. The scalar type is known at collection time.
-fn flatten_for_rayon_scalar(
-    data: Vec<u8>,
-    opts: &core::FlattenOptions,
-) -> Result<Vec<(String, JsonScalar)>, String> {
-    core::parse_and_flatten_owned_with_buf_scalar(data, opts)
-}
-
-/// Build a Python dict from collected scalars — single pass over the Vec with GIL.
-fn build_dict_from_scalars(py: Python<'_>, scalar_vec: &[(String, JsonScalar)]) -> PyResult<Py<PyDict>> {
-    let dict = PyDict::new_bound(py);
-    for (k, scalar) in scalar_vec {
-        let val = match scalar {
-            JsonScalar::I64(n) => (*n).into_py(py),
-            JsonScalar::U64(n) => (*n).into_py(py),
-            JsonScalar::F64(f) => (*f).into_py(py),
-            JsonScalar::Bool(b) => (*b).into_py(py),
-            JsonScalar::Null => py.None(),
-            JsonScalar::Str(s) => PyString::new_bound(py, s.as_str()).into(),
-        };
-        dict.set_item(k, val)?;
-    }
-    Ok(dict.unbind())
 }
 
 /// Build FlattenOptions from Python-side optional arguments.
@@ -250,12 +223,11 @@ impl NdjsonIterator {
             // simd_json works on raw bytes — no UTF-8 required.
             match core::parse_and_flatten_strings(trimmed, &slf.opts.to_core()) {
                 Ok(map) => {
-                    let dict = if slf.opts.preserve_types {
-                        build_dict_from_strings_preserve(py, &map)?
-                    } else {
-                        build_dict_from_strings_fast(py, &map)?
-                    };
-                    return Ok(Some(dict.into_py(py)));
+                    let dict = PyDict::new_bound(py);
+                    for (k, v) in map {
+                        dict.set_item(k, v)?;
+                    }
+                    return Ok(Some(dict.into()));
                 }
                 Err(e) if slf.strict => {
                     // In strict mode, include line number in the error message.
@@ -277,7 +249,7 @@ fn flatten_with_opts(
     data: Vec<u8>,
     py: Python<'_>,
     opts: &FlattenOptions,
-) -> PyResult<Vec<(String, PyObject)>> {
+) -> PyResult<IndexMap<String, PyObject>> {
     let core_opts = core::FlattenOptions {
         sep: opts.sep.clone(),
         array_prefix: opts.array_prefix.clone(),
@@ -290,10 +262,10 @@ fn flatten_with_opts(
         flatten_to_pyobject(data, &core_opts, py)
     } else {
         // String-only path: parse in core (no copy avoided), then convert strings to PyObjects.
-        let string_vec = flatten_to_strings(data, &core_opts)?;
-        let mut result: Vec<(String, PyObject)> = Vec::with_capacity(string_vec.len());
-        for (k, v) in string_vec {
-            result.push((k, PyString::new_bound(py, &v).into()));
+        let string_map = flatten_to_strings(data, &core_opts)?;
+        let mut result = IndexMap::new();
+        for (k, v) in string_map {
+            result.insert(k, PyString::new_bound(py, &v).into());
         }
         Ok(result)
     }
@@ -358,7 +330,7 @@ fn normalize_one(
 
     let result = flatten_with_opts(json_bytes, py, &opts)?;
 
-    // Convert Vec<(String, PyObject)> to Python dict
+    // Convert IndexMap<String, PyObject> to Python dict
     let py_dict = PyDict::new_bound(py);
     for (k, v) in result {
         py_dict.set_item(k, v)?;
@@ -404,53 +376,38 @@ fn normalize_many(
     });
 
     // Rayon phase: parse + flatten — returns plain Rust Result (no GIL needed).
-    // For preserve_types mode we collect JsonScalar directly; for string-only mode we use the existing String path.
+    let string_results: Vec<Result<IndexMap<String, String>, String>> = owned_bytes
+        .into_par_iter()
+        .map(|data| {
+            flatten_for_rayon(data, &core_opts)
+        })
+        .collect();
+
+    // Collect results into a Python list (holds GIL once).
     let py_list = PyList::empty_bound(py);
-
-    if preserve_types {
-        let scalar_results: Vec<Result<Vec<(String, JsonScalar)>, String>> = owned_bytes
-            .into_par_iter()
-            .map(|data| {
-                flatten_for_rayon_scalar(data, &core_opts)
-            })
-            .collect();
-
-        for scalar_vec in scalar_results {
-            let v = match scalar_vec {
-                Ok(m) => m,
-                Err(e) => return Err(pyo3::exceptions::PyValueError::new_err(e)),
-            };
-            let dict = build_dict_from_scalars(py, &v)?;
+    for string_map in string_results {
+        let map = match string_map {
+            Ok(m) => m,
+            Err(e) => return Err(pyo3::exceptions::PyValueError::new_err(e)),
+        };
+        if preserve_types {
+            let dict = build_dict_from_strings_preserve(py, &map)?;
+            py_list.append(dict)?;
+        } else {
+            let dict = build_dict_from_strings_fast(py, &map)?;
             py_list.append(dict)?;
         }
-    } else {
-        let string_results: Vec<Result<Vec<(String, String)>, String>> = owned_bytes
-            .into_par_iter()
-            .map(|data| {
-                flatten_for_rayon(data, &core_opts)
-            })
-            .collect();
-
-        for string_vec in string_results {
-            let v = match string_vec {
-                Ok(m) => m,
-                Err(e) => return Err(pyo3::exceptions::PyValueError::new_err(e)),
-            };
-            let dict = build_dict_from_strings_fast(py, &v)?;
-            py_list.append(dict)?;
-        }
-    };
-
+    }
     Ok(py_list.into())
 }
 
 /// Build a Python dict by converting each string value back to its original type.
 fn build_dict_from_strings_preserve(
     py: Python<'_>,
-    vec: &[(String, String)],
+    map: &IndexMap<String, String>,
 ) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new_bound(py);
-    for (k, v) in vec {
+    for (k, v) in map {
         let val: PyObject = convert_string_to_pyobject(py, v);
         dict.set_item(k, val)?;
     }
@@ -460,10 +417,10 @@ fn build_dict_from_strings_preserve(
 /// Build a Python dict with string-only values — no type conversion.
 fn build_dict_from_strings_fast(
     py: Python<'_>,
-    vec: &[(String, String)],
+    map: &IndexMap<String, String>,
 ) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new_bound(py);
-    for (k, v) in vec {
+    for (k, v) in map {
         // Pre-alloc the string PyObject once.
         let s = PyString::new_bound(py, v.as_str());
         dict.set_item(k, &s)?;
@@ -516,16 +473,6 @@ fn rustjsonnorm(m: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use super::*;
 
-    /// Helper to look up a value by key in a `Vec<(String, T)>`.
-    fn vec_find<'a, T>(vec: &'a [(String, T)], key: &str) -> Option<&'a T> {
-        vec.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| v)
-    }
-
-    /// Helper to check if a key exists in a `Vec<(String, T)>`.
-    fn vec_contains_key<T>(vec: &[(String, T)], key: &str) -> bool {
-        vec.iter().any(|(k, _)| k.as_str() == key)
-    }
-
     #[test]
     fn test_flat_object() {
         let json = r#"{"a": 1, "b": "hello", "c": true}"#;
@@ -540,7 +487,7 @@ mod tests {
         let opts = crate::core::FlattenOptions::default();
         let result = core::parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(result.len(), 2);
-        assert!(vec_find(&result, "user.name").is_some());
+        assert!(result.contains_key("user.name"));
     }
 
     #[test]
@@ -574,7 +521,7 @@ mod tests {
         let opts = crate::core::FlattenOptions::default();
         let result = core::parse_and_flatten_owned(data.clone(), &opts).unwrap();
         assert_eq!(result.len(), 2);
-        assert_eq!(vec_find(&result, "x").map(|s| s.as_str()), Some("42"));
+        assert_eq!(result.get("x").map(|s| s.as_str()), Some("42"));
     }
 
     #[test]
@@ -629,9 +576,9 @@ mod tests {
         let json = r#"{"x": "hello", "y": 123}"#;
         let data = json.as_bytes().to_vec();
         let opts = crate::core::FlattenOptions::default();
-        let result: Vec<(String, String)> = core::parse_and_flatten_owned(data, &opts).unwrap();
-        assert_eq!(vec_find(&result, "x"), Some(&"hello".to_string()));
-        assert_eq!(vec_find(&result, "y"), Some(&"123".to_string()));
+        let result: IndexMap<String, String> = core::parse_and_flatten_owned(data, &opts).unwrap();
+        assert_eq!(result.get("x"), Some(&"hello".to_string()));
+        assert_eq!(result.get("y"), Some(&"123".to_string()));
     }
 
     /// Test that the hard depth cap prevents runaway recursion.
@@ -645,7 +592,7 @@ mod tests {
         };
         let json = r#"{"a":{"b":{"c":"deep"}}}"#;
         let result = core::parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
-        assert!(vec_find(&result, "a.b.c").is_some());
+        assert!(result.contains_key("a.b.c"));
     }
 
     /// Test that build_flatten_options produces correct options.
