@@ -223,11 +223,12 @@ impl NdjsonIterator {
             // simd_json works on raw bytes — no UTF-8 required.
             match core::parse_and_flatten_strings(trimmed, &slf.opts.to_core()) {
                 Ok(map) => {
-                    let dict = PyDict::new_bound(py);
-                    for (k, v) in map {
-                        dict.set_item(k, v)?;
-                    }
-                    return Ok(Some(dict.into()));
+                    let dict = if slf.opts.preserve_types {
+                        build_dict_from_strings_preserve(py, &map)?
+                    } else {
+                        build_dict_from_strings_fast(py, &map)?
+                    };
+                    return Ok(Some(dict.into_py(py)));
                 }
                 Err(e) if slf.strict => {
                     // In strict mode, include line number in the error message.
