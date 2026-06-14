@@ -17,15 +17,15 @@ pub enum JsonScalar {
     Str(String),
 }
 
-/// Leaf handler that collects `IndexMap<String, JsonScalar>` for the parallel preserve_types path.
+/// Leaf handler that collects `Vec<(String, JsonScalar)>` for the parallel preserve_types path.
 pub struct ScalarHandler {
-    pub out: IndexMap<String, JsonScalar>,
+    pub out: Vec<(String, JsonScalar)>,
 }
 
 impl ScalarHandler {
     pub fn new() -> Self {
         Self {
-            out: IndexMap::new(),
+            out: Vec::new(),
         }
     }
 }
@@ -43,11 +43,10 @@ impl LeafHandler for ScalarHandler {
             },
             _ => return, // unexpected — skip
         };
-        self.out.insert(key.to_string(), scalar);
+        self.out.push((key.to_string(), scalar));
     }
 }
 
-use indexmap::IndexMap;
 use simd_json::borrowed::to_value;
 use simd_json::prelude::*;
 
@@ -79,7 +78,7 @@ pub const MAX_DEPTH_HARD_CAP: usize = 1024;
 pub fn parse_and_flatten_strings(
     data: &[u8],
     opts: &FlattenOptions,
-) -> Result<IndexMap<String, String>, String> {
+) -> Result<Vec<(String, String)>, String> {
     let mut owned = data.to_vec();
     do_parse(&mut owned, opts)
 }
@@ -90,18 +89,18 @@ pub fn parse_and_flatten_strings(
 pub fn parse_and_flatten_owned(
     mut data: Vec<u8>,
     opts: &FlattenOptions,
-) -> Result<IndexMap<String, String>, String> {
+) -> Result<Vec<(String, String)>, String> {
     do_parse(&mut data, opts)
 }
 
-fn do_parse(data: &mut [u8], opts: &FlattenOptions) -> Result<IndexMap<String, String>, String> {
+fn do_parse(data: &mut [u8], opts: &FlattenOptions) -> Result<Vec<(String, String)>, String> {
     let value = to_value(data).map_err(|e| e.to_string())?;
 
     if !matches!(value, Value::Object(_)) {
         return Err("Top-level JSON must be an object".to_string());
     }
 
-    let mut result = IndexMap::<String, String>::new();
+    let mut result: Vec<(String, String)> = Vec::new();
     flatten_json_to_strings(&value, "", &mut result, opts, 0);
     Ok(result)
 }
@@ -141,24 +140,24 @@ where
 }
 
 struct IndexMapHandler<'a> {
-    out: IndexMap<String, String>,
+    out: Vec<(String, String)>,
     _phantom: std::marker::PhantomData<&'a ()>,
 }
 
 impl LeafHandler for IndexMapHandler<'_> {
     fn handle_leaf(&mut self, key: &str, value: &Value<'_>) {
         if let Some(s) = value_to_string(value) {
-            self.out.insert(key.to_string(), s);
+            self.out.push((key.to_string(), s));
         }
     }
 }
 
 /// Parse JSON from an owned `Vec<u8>` buffer using a shared string buffer for key construction.
-/// Returns the fully-built IndexMap in one shot — rayon-friendly (no PyO3 GIL acquisition during parallel execution).
+/// Returns the fully-built Vec in one shot — rayon-friendly (no PyO3 GIL acquisition during parallel execution).
 pub fn parse_and_flatten_owned_with_buf(
     mut data: Vec<u8>,
     opts: &FlattenOptions,
-) -> Result<IndexMap<String, String>, String> {
+) -> Result<Vec<(String, String)>, String> {
     let value = to_value(&mut data).map_err(|e| e.to_string())?;
 
     if !matches!(value, Value::Object(_)) {
@@ -166,17 +165,17 @@ pub fn parse_and_flatten_owned_with_buf(
     }
 
     let mut buf = String::with_capacity(64);
-    let mut handler = IndexMapHandler { out: IndexMap::new(), _phantom: std::marker::PhantomData };
+    let mut handler = IndexMapHandler { out: Vec::new(), _phantom: std::marker::PhantomData };
     flatten_with_buf(&value, &mut buf, &mut handler, opts, 0);
     Ok(handler.out)
 }
 
-/// Same as `parse_and_flatten_owned_with_buf` but collects `IndexMap<String, JsonScalar>` instead of strings.
+/// Same as `parse_and_flatten_owned_with_buf` but collects `Vec<(String, JsonScalar)>` instead of strings.
 /// This avoids the String→parse round-trip for preserve_types mode — the scalar type is known at collection time.
 pub fn parse_and_flatten_owned_with_buf_scalar(
     mut data: Vec<u8>,
     opts: &FlattenOptions,
-) -> Result<IndexMap<String, JsonScalar>, String> {
+) -> Result<Vec<(String, JsonScalar)>, String> {
     let value = to_value(&mut data).map_err(|e| e.to_string())?;
 
     if !matches!(value, Value::Object(_)) {
@@ -193,7 +192,7 @@ pub fn parse_and_flatten_owned_with_buf_scalar(
 fn flatten_json_to_strings(
     value: &Value<'_>,
     prefix: &str,
-    out: &mut IndexMap<String, String>,
+    out: &mut Vec<(String, String)>,
     opts: &FlattenOptions,
     depth: usize,
 ) {
@@ -202,13 +201,13 @@ fn flatten_json_to_strings(
 }
 
 struct StringHandler<'a> {
-    out: &'a mut IndexMap<String, String>,
+    out: &'a mut Vec<(String, String)>,
 }
 
 impl LeafHandler for StringHandler<'_> {
     fn handle_leaf(&mut self, key: &str, value: &Value<'_>) {
         if let Some(s) = value_to_string(value) {
-            self.out.insert(key.to_string(), s);
+            self.out.push((key.to_string(), s));
         }
     }
 }
@@ -321,14 +320,24 @@ fn node_to_string(node: &simd_json::StaticNode) -> String {
 mod tests {
     use super::*;
 
+    /// Helper to look up a value by key in a `Vec<(String, T)>`.
+    fn vec_find<'a, T>(vec: &'a [(String, T)], key: &str) -> Option<&'a T> {
+        vec.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| v)
+    }
+
+    /// Helper to check if a key exists in a `Vec<(String, _)>`.
+    fn vec_contains_key<T>(vec: &[(String, T)], key: &str) -> bool {
+        vec.iter().any(|(k, _)| k.as_str() == key)
+    }
+
     #[test]
     fn test_flat_object() {
         let json = r#"{"a": 1, "b": "hello", "c": true}"#;
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(result.len(), 3);
-        assert_eq!(result.get("a").map(|s| s.as_str()), Some("1"));
-        assert_eq!(result.get("b").map(|s| s.as_str()), Some("hello"));
+        assert_eq!(vec_find(&result, "a").map(|s| s.as_str()), Some("1"));
+        assert_eq!(vec_find(&result, "b").map(|s| s.as_str()), Some("hello"));
     }
 
     #[test]
@@ -337,8 +346,8 @@ mod tests {
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(result.len(), 2);
-        assert!(result.contains_key("user.name"));
-        assert!(result.contains_key("user.age"));
+        assert!(vec_contains_key(&result, "user.name"));
+        assert!(vec_contains_key(&result, "user.age"));
     }
 
     #[test]
@@ -347,9 +356,9 @@ mod tests {
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(result.len(), 3);
-        assert!(result.contains_key("items[0]"));
-        assert!(result.contains_key("items[1]"));
-        assert!(result.contains_key("items[2]"));
+        assert!(vec_contains_key(&result, "items[0]"));
+        assert!(vec_contains_key(&result, "items[1]"));
+        assert!(vec_contains_key(&result, "items[2]"));
     }
 
     #[test]
@@ -358,8 +367,8 @@ mod tests {
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(result.len(), 4);
-        assert!(result.contains_key("matrix[0][0]"));
-        assert!(result.contains_key("matrix[1][1]"));
+        assert!(vec_contains_key(&result, "matrix[0][0]"));
+        assert!(vec_contains_key(&result, "matrix[1][1]"));
     }
 
     #[test]
@@ -415,7 +424,7 @@ mod tests {
             ..Default::default()
         };
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
-        assert!(result.contains_key("a.b")); // depth=0(root)->"a"(1, Object)-> "b"(2, leaf) inserted
+        assert!(vec_contains_key(&result, "a.b")); // depth=0(root)->"a"(1, Object)-> "b"(2, leaf) inserted
     }
 
     #[test]
@@ -427,8 +436,8 @@ mod tests {
             ..Default::default()
         };
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
-        assert!(result.contains_key("x"));
-        assert!(result.contains_key("y"));
+        assert!(vec_contains_key(&result, "x"));
+        assert!(vec_contains_key(&result, "y"));
     }
 
     #[test]
@@ -439,7 +448,7 @@ mod tests {
             ..Default::default()
         };
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
-        assert!(result.contains_key("user_name"));
+        assert!(vec_contains_key(&result, "user_name"));
     }
 
     #[test]
@@ -463,7 +472,7 @@ mod tests {
         let json = r#"{"a": {"b": {"c": {"d": {"e": "deep"}}}}}"#;
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
-        assert!(result.contains_key("a.b.c.d.e"));
+        assert!(vec_contains_key(&result, "a.b.c.d.e"));
     }
 
     #[test]
@@ -513,8 +522,8 @@ mod tests {
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(result.len(), 6);
-        assert_eq!(result.get("bool_true").map(|s| s.as_str()), Some("true"));
-        assert_eq!(result.get("bool_false").map(|s| s.as_str()), Some("false"));
+        assert_eq!(vec_find(&result, "bool_true").map(|s| s.as_str()), Some("true"));
+        assert_eq!(vec_find(&result, "bool_false").map(|s| s.as_str()), Some("false"));
     }
 
     #[test]
@@ -523,7 +532,7 @@ mod tests {
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         // IndexMap preserves insertion order
-        let keys: Vec<&String> = result.keys().collect();
+        let keys: Vec<&String> = result.iter().map(|(k, _)| k).collect();
         assert_eq!(keys[0], "z");
         assert_eq!(keys[1], "a");
         assert_eq!(keys[2], "m");
@@ -535,8 +544,8 @@ mod tests {
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(result.len(), 2);
-        assert!(result.contains_key("users[0].name"));
-        assert!(result.contains_key("users[1].name"));
+        assert!(vec_contains_key(&result, "users[0].name"));
+        assert!(vec_contains_key(&result, "users[1].name"));
     }
 
     #[test]
@@ -544,7 +553,7 @@ mod tests {
         let json = r#"{"a": [[[1]]]}"#;
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
-        assert!(result.contains_key("a[0][0][0]"));
+        assert!(vec_contains_key(&result, "a[0][0][0]"));
     }
 
     #[test]
@@ -556,7 +565,7 @@ mod tests {
             ..Default::default()
         };
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
-        assert!(result.contains_key("items<0>"));
+        assert!(vec_contains_key(&result, "items<0>"));
     }
 
     #[test]
@@ -565,7 +574,7 @@ mod tests {
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(result.len(), 5);
-        let keys: Vec<&String> = result.keys().collect();
+        let keys: Vec<&String> = result.iter().map(|(k, _)| k).collect();
         for i in 0..keys.len() - 1 {
             assert!(&keys[i] < &keys[i + 1] || keys[i].starts_with(keys[i + 1]));
             // preserve insertion order
@@ -577,9 +586,9 @@ mod tests {
         let json = r#"{"a": "0", "b": "false", "c": "null"}"#;
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
-        assert_eq!(result.get("a").map(|s| s.as_str()), Some("0"));
-        assert_eq!(result.get("b").map(|s| s.as_str()), Some("false"));
-        assert_eq!(result.get("c").map(|s| s.as_str()), Some("null"));
+        assert_eq!(vec_find(&result, "a").map(|s| s.as_str()), Some("0"));
+        assert_eq!(vec_find(&result, "b").map(|s| s.as_str()), Some("false"));
+        assert_eq!(vec_find(&result, "c").map(|s| s.as_str()), Some("null"));
     }
 
     #[test]
@@ -587,7 +596,7 @@ mod tests {
         let json = r#"{"a": ""}"#;
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
-        assert_eq!(result.get("a").map(|s| s.as_str()), Some(""));
+        assert_eq!(vec_find(&result, "a").map(|s| s.as_str()), Some(""));
     }
 
     #[test]
@@ -595,7 +604,7 @@ mod tests {
         let json = r#"{"a": -1, "b": -3.14}"#;
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
-        assert_eq!(result.get("a").map(|s| s.as_str()), Some("-1"));
+        assert_eq!(vec_find(&result, "a").map(|s| s.as_str()), Some("-1"));
     }
 
     #[test]
@@ -603,7 +612,7 @@ mod tests {
         let json = r#"{"int": 0, "float": 0.0}"#;
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
-        assert_eq!(result.get("int").map(|s| s.as_str()), Some("0"));
+        assert_eq!(vec_find(&result, "int").map(|s| s.as_str()), Some("0"));
     }
 
     // ── Overflow / boundary tests ──────────────────────────────────────
@@ -615,7 +624,7 @@ mod tests {
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(
-            result.get("a").map(|s| s.as_str()),
+            vec_find(&result, "a").map(|s| s.as_str()),
             Some("-9223372036854775808")
         );
     }
@@ -626,7 +635,7 @@ mod tests {
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(
-            result.get("a").map(|s| s.as_str()),
+            vec_find(&result, "a").map(|s| s.as_str()),
             Some("9223372036854775807")
         );
     }
@@ -734,7 +743,7 @@ mod tests {
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(result.len(), 2);
         // Empty string should be ""
-        assert_eq!(result.get("a").map(|s| s.as_str()), Some(""));
+        assert_eq!(vec_find(&result, "a").map(|s| s.as_str()), Some(""));
     }
 
     #[test]
@@ -744,7 +753,7 @@ mod tests {
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(result.len(), 2);
         // Values are strings, so they should include the quotes' content exactly
-        assert_eq!(result.get("a").map(|s| s.as_str()), Some("123"));
+        assert_eq!(vec_find(&result, "a").map(|s| s.as_str()), Some("123"));
     }
 
     #[test]
@@ -778,11 +787,12 @@ mod tests {
 
     #[test]
     fn test_duplicate_keys() {
-        // JSON spec says last value wins. simd-json may keep first or last.
+        // JSON spec says last value wins. simd-json keeps the first occurrence.
+        // Vec-based flattening preserves both entries (no dedup).
         let json = r#"{"a": 1, "a": 2}"#;
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
-        assert_eq!(result.len(), 1); // Deduplicated key
+        assert_eq!(result.len(), 2); // Vec keeps both — dedup eliminated in favour of speed
     }
 
     #[test]
@@ -792,7 +802,7 @@ mod tests {
             "{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{\"i\":{\"j\":9}}}}}}}}}}";
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
-        assert!(result.contains_key("a.b.c.d.e.f.g.h.i.j"));
+        assert!(vec_contains_key(&result, "a.b.c.d.e.f.g.h.i.j"));
     }
 
     #[test]
@@ -845,7 +855,7 @@ mod tests {
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         // Array elements are indexed: items[0].k0, items[0].k1, etc.
-        assert!(result.contains_key("items[0].k0"));
+        assert!(vec_contains_key(&result, "items[0].k0"));
     }
 
     #[test]
@@ -853,7 +863,7 @@ mod tests {
         let json = r#"{"a": [[[[1]]]]}"#;
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
-        assert!(result.contains_key("a[0][0][0][0]"));
+        assert!(vec_contains_key(&result, "a[0][0][0][0]"));
     }
 
     #[test]
@@ -872,7 +882,7 @@ mod tests {
         let json = r#"{"a": -9223372036854775808}"#;
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
-        assert!(result.get("a").is_some());
+        assert!(vec_contains_key(&result, "a"));
     }
 
     #[test]
@@ -1017,7 +1027,7 @@ mod tests {
         };
         let json = r#"{"a": [1,2]}"#;
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
-        assert!(result.contains_key("a⟨0⟩"));
+        assert!(vec_contains_key(&result, "a⟨0⟩"));
     }
 
     #[test]
@@ -1028,7 +1038,7 @@ mod tests {
         };
         let json = r#"{"a": {"b": 1}}"#;
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
-        assert!(result.contains_key("a→b"));
+        assert!(vec_contains_key(&result, "a→b"));
     }
 
     #[test]
@@ -1216,7 +1226,7 @@ mod tests {
         };
         let result = parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         // depth=0(root)->"a"(1 Array)->[0](2 Array)->[0][0](3 Array)->[0][0][0](4 Array)->[0][0][0][0](5 Array)->[0][0][0][0][0]=leaf at depth 6 < max_depth 7
-        assert!(result.contains_key("a[0][0][0][0][0]"));
+        assert!(vec_contains_key(&result, "a[0][0][0][0][0]"));
     }
 
     #[test]
@@ -1228,7 +1238,7 @@ mod tests {
         let opts = FlattenOptions::default();
         let result = parse_and_flatten_owned(data.clone(), &opts).unwrap();
         assert_eq!(result.len(), 2);
-        assert_eq!(result.get("x").map(|s| s.as_str()), Some("42"));
+        assert_eq!(vec_find(&result, "x").map(|s| s.as_str()), Some("42"));
     }
 
     #[test]
