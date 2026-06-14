@@ -6,6 +6,8 @@ pub mod core;
 
 pub use crate::core::LeafHandler;
 
+use crate::core::JsonScalar;
+
 use indexmap::IndexMap;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PyString};
@@ -104,6 +106,32 @@ fn flatten_for_rayon(
     opts: &core::FlattenOptions,
 ) -> Result<IndexMap<String, String>, String> {
     core::parse_and_flatten_owned_with_buf(data, opts)
+}
+
+/// Rayon-friendly variant that collects `IndexMap<String, JsonScalar>` for the preserve_types path.
+/// No GIL needed — raw Rust types only. The scalar type is known at collection time.
+fn flatten_for_rayon_scalar(
+    data: Vec<u8>,
+    opts: &core::FlattenOptions,
+) -> Result<IndexMap<String, JsonScalar>, String> {
+    core::parse_and_flatten_owned_with_buf_scalar(data, opts)
+}
+
+/// Build a Python dict from collected scalars — single pass over the map with GIL.
+fn build_dict_from_scalars(py: Python<'_>, scalar_map: &IndexMap<String, JsonScalar>) -> PyResult<Py<PyDict>> {
+    let dict = PyDict::new_bound(py);
+    for (k, scalar) in scalar_map {
+        let val = match scalar {
+            JsonScalar::I64(n) => (*n).into_py(py),
+            JsonScalar::U64(n) => (*n).into_py(py),
+            JsonScalar::F64(f) => (*f).into_py(py),
+            JsonScalar::Bool(b) => (*b).into_py(py),
+            JsonScalar::Null => py.None(),
+            JsonScalar::Str(s) => PyString::new_bound(py, s.as_str()).into(),
+        };
+        dict.set_item(k, val)?;
+    }
+    Ok(dict.unbind())
 }
 
 /// Build FlattenOptions from Python-side optional arguments.
@@ -377,28 +405,43 @@ fn normalize_many(
     });
 
     // Rayon phase: parse + flatten — returns plain Rust Result (no GIL needed).
-    let string_results: Vec<Result<IndexMap<String, String>, String>> = owned_bytes
-        .into_par_iter()
-        .map(|data| {
-            flatten_for_rayon(data, &core_opts)
-        })
-        .collect();
-
-    // Collect results into a Python list (holds GIL once).
+    // For preserve_types mode we collect JsonScalar directly; for string-only mode we use the existing String path.
     let py_list = PyList::empty_bound(py);
-    for string_map in string_results {
-        let map = match string_map {
-            Ok(m) => m,
-            Err(e) => return Err(pyo3::exceptions::PyValueError::new_err(e)),
-        };
-        if preserve_types {
-            let dict = build_dict_from_strings_preserve(py, &map)?;
+
+    if preserve_types {
+        let scalar_results: Vec<Result<IndexMap<String, JsonScalar>, String>> = owned_bytes
+            .into_par_iter()
+            .map(|data| {
+                flatten_for_rayon_scalar(data, &core_opts)
+            })
+            .collect();
+
+        for scalar_map in scalar_results {
+            let map = match scalar_map {
+                Ok(m) => m,
+                Err(e) => return Err(pyo3::exceptions::PyValueError::new_err(e)),
+            };
+            let dict = build_dict_from_scalars(py, &map)?;
             py_list.append(dict)?;
-        } else {
+        }
+    } else {
+        let string_results: Vec<Result<IndexMap<String, String>, String>> = owned_bytes
+            .into_par_iter()
+            .map(|data| {
+                flatten_for_rayon(data, &core_opts)
+            })
+            .collect();
+
+        for string_map in string_results {
+            let map = match string_map {
+                Ok(m) => m,
+                Err(e) => return Err(pyo3::exceptions::PyValueError::new_err(e)),
+            };
             let dict = build_dict_from_strings_fast(py, &map)?;
             py_list.append(dict)?;
         }
-    }
+    };
+
     Ok(py_list.into())
 }
 

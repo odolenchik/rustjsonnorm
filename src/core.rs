@@ -5,6 +5,48 @@ pub use simd_json::borrowed::Value;
 
 use std::fmt::Write as _;
 
+/// Internally-tagged scalar representation used during parallel flattening.
+/// Avoids String allocation + double parse round-trip for type-preserving mode.
+#[derive(Clone)]
+pub enum JsonScalar {
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    Bool(bool),
+    Null,
+    Str(String),
+}
+
+/// Leaf handler that collects `IndexMap<String, JsonScalar>` for the parallel preserve_types path.
+pub struct ScalarHandler {
+    pub out: IndexMap<String, JsonScalar>,
+}
+
+impl ScalarHandler {
+    pub fn new() -> Self {
+        Self {
+            out: IndexMap::new(),
+        }
+    }
+}
+
+impl LeafHandler for ScalarHandler {
+    fn handle_leaf(&mut self, key: &str, value: &Value<'_>) {
+        let scalar = match value {
+            Value::String(s) => JsonScalar::Str(s.to_string()),
+            Value::Static(node) => match node {
+                simd_json::StaticNode::Bool(b) => JsonScalar::Bool(*b),
+                simd_json::StaticNode::I64(n) => JsonScalar::I64(*n),
+                simd_json::StaticNode::U64(n) => JsonScalar::U64(*n),
+                simd_json::StaticNode::F64(n) => JsonScalar::F64(*n),
+                simd_json::StaticNode::Null => JsonScalar::Null,
+            },
+            _ => return, // unexpected — skip
+        };
+        self.out.insert(key.to_string(), scalar);
+    }
+}
+
 use indexmap::IndexMap;
 use simd_json::borrowed::to_value;
 use simd_json::prelude::*;
@@ -125,6 +167,24 @@ pub fn parse_and_flatten_owned_with_buf(
 
     let mut buf = String::with_capacity(64);
     let mut handler = IndexMapHandler { out: IndexMap::new(), _phantom: std::marker::PhantomData };
+    flatten_with_buf(&value, &mut buf, &mut handler, opts, 0);
+    Ok(handler.out)
+}
+
+/// Same as `parse_and_flatten_owned_with_buf` but collects `IndexMap<String, JsonScalar>` instead of strings.
+/// This avoids the String→parse round-trip for preserve_types mode — the scalar type is known at collection time.
+pub fn parse_and_flatten_owned_with_buf_scalar(
+    mut data: Vec<u8>,
+    opts: &FlattenOptions,
+) -> Result<IndexMap<String, JsonScalar>, String> {
+    let value = to_value(&mut data).map_err(|e| e.to_string())?;
+
+    if !matches!(value, Value::Object(_)) {
+        return Err("Top-level JSON must be an object".to_string());
+    }
+
+    let mut buf = String::with_capacity(64);
+    let mut handler = ScalarHandler::new();
     flatten_with_buf(&value, &mut buf, &mut handler, opts, 0);
     Ok(handler.out)
 }

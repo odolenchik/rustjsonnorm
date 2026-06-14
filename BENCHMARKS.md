@@ -101,6 +101,30 @@ Replaced `Arc<FlattenOptions>` with owned `FlattenOptions` in `NdjsonIterator`. 
 
 Change is within measurement noise — the one-time `Arc::clone()` per iteration is negligible compared to I/O and JSON parsing cost. The benefit is a cleaner ownership model with no heap allocation for the reference count.
 
+### 2026-06-14T17:00Z — Eliminate double parse in preserve_types normalize_many
+
+**Problem:** `normalize_many` with `preserve_types=true` had a two-step round-trip for every leaf value: during the rayon phase, `value_to_string()` converted each scalar to `String`, then after rayon collected, `build_dict_from_strings_preserve()` parsed each string back (`parse::<i64>()`, `parse::<u64>()`, etc.) to create Python objects. This was wasted work — the scalar type was already known during flattening.
+
+**Solution:** Added `JsonScalar` enum (`I64`, `U64`, `F64`, `Bool`, `Null`, `Str`) and a new `ScalarHandler` that collects `IndexMap<String, JsonScalar>` directly in the rayon phase (no GIL). After rayon completes, `build_dict_from_scalars()` creates Python objects in a single pass from the enum variants — integers/booleans go straight to `into_py()`, strings only get allocated once.
+
+| Code change | Module |
+|---|---|
+| Added `JsonScalar` enum + `ScalarHandler` + `parse_and_flatten_owned_with_buf_scalar()` | `src/core.rs` |
+| Added `flatten_for_rayon_scalar()` + `build_dict_from_scalars()`; rewrote `normalize_many` to dispatch to scalar path when `preserve_types=true` | `src/lib.rs` |
+
+**Benchmark comparison (preserve_types mode, benches/benchmarks.py):**
+
+| Suite | Before (ms) | After (ms) | Δ |
+|---|---:|---:|---:|
+| flat_10k | 40.97 | **34.19** | −16.5% |
+| nested_5k | 8.44 | **6.86** | −18.7% |
+| deep_2k | 1.81 | **1.56** | −13.8% |
+| arrays_3k | 19.77 | **10.81** | −45.3% |
+| hybrid_3k | 8.38 | **5.31** | −36.6% |
+| **TOTAL (preserve_types)** | **79.37** | **58.74** | **−26.0%** |
+
+The arrays suite sees the biggest win because `preserve_types` previously had to parse every array element's string representation back into a Python object — now integers/floats go directly via enum dispatch without any intermediate allocation or parsing. Overall total speedup is ~1.3x faster for preserve_types mode, closing the gap toward string-only performance (71.92ms baseline).
+
 ### 2026-06-12T20:50Z — Read NDJSON lines as raw bytes instead of String
 
 Replaced `BufReader::read_line(&mut String)` with `BufReader::read_until(b'\n', &mut Vec<u8>)` in `NdjsonIterator`. This skips UTF-8 validation overhead when reading lines, since `simd_json::from_slice` operates on raw bytes and doesn't require valid UTF-8 input. Added `trim_trailing_newline()` that finds the last non-whitespace byte position directly on `&[u8]`.
