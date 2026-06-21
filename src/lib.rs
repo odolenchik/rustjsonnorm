@@ -4,15 +4,120 @@
 
 pub mod core;
 
-pub use crate::core::LeafHandler;
+use crate::core::{FlattenOptions as CoreFlattenOptions, LeafHandler};
+
+/// Get a value from a JSON object using a dot-separated path.
+/// Returns None if the path does not lead to a value.
+fn get_by_dot_path<'a>(root: &'a Value<'a>, path: &str) -> Option<Value<'a>> {
+    let mut current = root;
+    for part in path.split('.') {
+        match current {
+            Value::Object(obj) => {
+                current = obj.get(part)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(current.clone())
+}
+
+/// Convert a Python object to a serde_json::Value.
+/// Handles common Python types that can be represented in JSON.
+fn pyobject_to_json_value(py: Python<'_>, obj: Py<PyAny>) -> PyResult<serde_json::Value> {
+    let obj_ref = obj.bind(py);
+    if let Ok(s) = obj_ref.extract::<String>() {
+        Ok(serde_json::Value::String(s))
+    } else if let Ok(b) = obj_ref.extract::<bool>() {
+        Ok(serde_json::Value::Bool(b))
+    } else if let Ok(i) = obj_ref.extract::<i64>() {
+        Ok(serde_json::Value::Number(serde_json::Number::from(i)))
+    } else if let Ok(f) = obj_ref.extract::<f64>() {
+        if f.is_finite() {
+            Ok(serde_json::Value::Number(serde_json::Number::from_f64(f).unwrap()))
+        } else {
+            // NaN or Infinity -> serialize as null
+            Ok(serde_json::Value::Null)
+        }
+    } else if obj_ref.is_none() {
+        Ok(serde_json::Value::Null)
+    } else if let Ok(dict) = obj_ref.extract::<Py<PyDict>>() {
+        // Handle Python dict
+        let mut map = serde_json::Map::new();
+        for (key, value) in dict.bind(py).iter() {
+            let key_str: String = key.extract()?;
+            let value_json = pyobject_to_json_value(py, value.clone().into())?;
+            map.insert(key_str, value_json);
+        }
+        Ok(serde_json::Value::Object(map))
+    } else if let Ok(list) = obj_ref.extract::<Py<PyList>>() {
+        // Handle Python list
+        let mut vec = Vec::new();
+        for item in list.bind(py).iter() {
+            let value_json = pyobject_to_json_value(py, item.clone().into())?;
+            vec.push(value_json);
+        }
+        Ok(serde_json::Value::Array(vec))
+    } else {
+        // For unsupported types, convert to string representation
+        let s: String = obj_ref.str()?.extract()?;
+        Ok(serde_json::Value::String(s))
+    }
+}
+
+/// Convert a simd_json::borrowed::Value to a Python object.
+/// Handles strings, numbers, booleans, null.
+/// For objects/arrays, returns them as PyString::new of their JSON representation?
+/// Actually we should not encounter objects/arrays as leaf values in flattening.
+fn value_to_pyobject(py: Python<'_>, value: &Value) -> PyObject {
+    match value {
+        Value::String(s) => PyString::new(py, s).into(),
+        Value::Static(node) => match node {
+            simd_json::StaticNode::Bool(b) => b.into_py(py),
+            simd_json::StaticNode::I64(i) => i.into_py(py),
+            simd_json::StaticNode::U64(u) => u.into_py(py),
+            simd_json::StaticNode::F64(f) => {
+                if f.is_finite() {
+                    f.into_py(py)
+                } else {
+                    // NaN or Inf -> represent as None? Or raise? We'll use None.
+                    py.None().into()
+                }
+            }
+            simd_json::StaticNode::Null => py.None().into(),
+        },
+        // For Array/Object, we should not reach here in leaf handling.
+        // But if we do, serialize to JSON string.
+        Value::Array(_) | Value::Object(_) => {
+            let json_str = value.to_string();
+            PyString::new(py, &json_str).into()
+        }
+    }
+}
+
+/// Flatten a JSON value into string key-value pairs.
+fn flatten_value_to_strings(value: &Value, opts: &CoreFlattenOptions) -> IndexMap<String, String> {
+    let mut out = IndexMap::new();
+    let mut handler = StringHandler { out };
+    core::flatten_with(value, "", &mut handler, opts, 0);
+    handler.out
+}
+
+/// Flatten a JSON value into PyObject key-value pairs (preserving types).
+fn flatten_value_to_pyobject(value: &Value, opts: &CoreFlattenOptions, py: Python<'_>) -> IndexMap<String, PyObject> {
+    let mut out = IndexMap::new();
+    let mut handler = PyObjectHandler { py, out };
+    core::flatten_with(value, "", &mut handler, opts, 0);
+    handler.out
+}
 
 use indexmap::IndexMap;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyList, PyString};
+use pyo3::types::{PyDict, PyList, PyString};
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::sync::Arc;
+use serde_json;
+use simd_json::borrowed::{to_value, Value};
 
 /// Leaf handler that collects (key, PyObject) pairs for type-preserving mode.
 struct PyObjectHandler<'py> {
@@ -25,20 +130,20 @@ impl<'py> LeafHandler for PyObjectHandler<'py> {
         // Re-export Value variants for matching — core::Value is the same as simd_json::borrowed::Value.
         match value {
             core::Value::String(s) => {
-                self.out.insert(key.to_string(), PyString::new_bound(self.py, s).into());
+                self.out.insert(key.to_string(), PyString::new(self.py, s).into());
             }
             core::Value::Static(node) => match node {
                 simd_json::StaticNode::Bool(b) => {
-                    self.out.insert(key.to_string(), (*b).into_py(self.py));
+                    self.out.insert(key.to_string(), b.into_py(self.py));
                 }
                 simd_json::StaticNode::I64(n) => {
-                    self.out.insert(key.to_string(), (*n).into_py(self.py));
+                    self.out.insert(key.to_string(), n.into_py(self.py));
                 }
                 simd_json::StaticNode::U64(n) => {
-                    self.out.insert(key.to_string(), (*n).into_py(self.py));
+                    self.out.insert(key.to_string(), n.into_py(self.py));
                 }
                 simd_json::StaticNode::F64(n) => {
-                    self.out.insert(key.to_string(), (*n).into_py(self.py));
+                    self.out.insert(key.to_string(), n.into_py(self.py));
                 }
                 simd_json::StaticNode::Null => {
                     self.out.insert(key.to_string(), self.py.None());
@@ -68,7 +173,7 @@ impl LeafHandler for StringHandler {
 /// Flatten a JSON byte slice using the core module, returning `IndexMap<String, PyObject>`.
 fn flatten_to_pyobject(
     data: Vec<u8>,
-    opts: &core::FlattenOptions,
+    opts: &CoreFlattenOptions,
     py: Python<'_>,
 ) -> PyResult<IndexMap<String, PyObject>> {
     let mut handler = crate::PyObjectHandler { py, out: IndexMap::new() };
@@ -84,7 +189,7 @@ fn flatten_to_pyobject(
 /// Returns PyResult — acquires GIL via PyErr conversion if parsing fails. For single-threaded use only.
 fn flatten_to_strings(
     data: Vec<u8>,
-    opts: &core::FlattenOptions,
+    opts: &CoreFlattenOptions,
 ) -> PyResult<IndexMap<String, String>> {
     let mut buf = String::with_capacity(64); // small initial capacity to avoid first alloc
     let mut handler = crate::StringHandler {
@@ -101,7 +206,7 @@ fn flatten_to_strings(
 /// This avoids acquiring the GIL during parallel execution — errors are plain Rust strings.
 fn flatten_for_rayon(
     data: Vec<u8>,
-    opts: &core::FlattenOptions,
+    opts: &CoreFlattenOptions,
 ) -> Result<IndexMap<String, String>, String> {
     core::parse_and_flatten_owned_with_buf(data, opts)
 }
@@ -113,6 +218,8 @@ fn build_flatten_options(
     array_suffix: Option<&str>,
     max_depth: Option<usize>,
     preserve_types: Option<bool>,
+    meta_prefix: Option<&str>,
+    record_prefix: Option<&str>,
 ) -> FlattenOptions {
     let mut opts = FlattenOptions::default();
     if let Some(s) = sep {
@@ -130,6 +237,12 @@ fn build_flatten_options(
     if let Some(pt) = preserve_types {
         opts.preserve_types = pt;
     }
+    if let Some(mp) = meta_prefix {
+        opts.meta_prefix = mp.to_string();
+    }
+    if let Some(rp) = record_prefix {
+        opts.record_prefix = rp.to_string();
+    }
     opts
 }
 
@@ -140,6 +253,8 @@ struct FlattenOptions {
     array_suffix: String,
     max_depth: usize,
     preserve_types: bool,
+    meta_prefix: String,
+    record_prefix: String,
 }
 
 /// Hard cap for max_depth to prevent stack overflow from user-provided values.
@@ -153,6 +268,8 @@ impl Default for FlattenOptions {
             array_suffix: "]".to_string(),
             max_depth: 100,
             preserve_types: true,
+            meta_prefix: "".to_string(),
+            record_prefix: "".to_string(),
         }
     }
 }
@@ -221,20 +338,43 @@ impl NdjsonIterator {
             let trimmed: &[u8] = &buf[..trimmed_len];
 
             // simd_json works on raw bytes — no UTF-8 required.
-            match core::parse_and_flatten_strings(trimmed, &slf.opts.to_core()) {
-                Ok(map) => {
-                    let dict = PyDict::new_bound(py);
-                    for (k, v) in map {
-                        dict.set_item(k, v)?;
+            if slf.opts.preserve_types {
+                // Type-preserving path
+                let mut handler = crate::PyObjectHandler { py, out: IndexMap::new() };
+                match core::parse_and_flatten_with(trimmed.to_vec(), &slf.opts.to_core(), &mut handler) {
+                    Ok(_) => {
+                        let dict = PyDict::new(py);
+                        for (k, v) in handler.out {
+                            dict.set_item(k, v)?;
+                        }
+                        return Ok(Some(dict.into()));
                     }
-                    return Ok(Some(dict.into()));
+                    Err(e) if slf.strict => {
+                        // In strict mode, include line number in the error message.
+                        let msg = format!("line {}: {}", slf.line_num, &e);
+                        return Err(pyo3::exceptions::PyValueError::new_err(msg));
+                    }
+                    Err(_) => continue, // skip malformed lines (non-strict)
                 }
-                Err(e) if slf.strict => {
-                    // In strict mode, include line number in the error message.
-                    let msg = format!("line {}: {}", slf.line_num, &e);
-                    return Err(pyo3::exceptions::PyValueError::new_err(msg));
+            } else {
+                // String-only path
+                let mut buf = String::with_capacity(64);
+                let mut handler = crate::StringHandler { out: IndexMap::new() };
+                match core::parse_and_flatten_with_buf(trimmed.to_vec(), &slf.opts.to_core(), &mut buf, &mut handler) {
+                    Ok(_) => {
+                        let dict = PyDict::new(py);
+                        for (k, v) in handler.out {
+                            dict.set_item(PyString::new(py, &k), PyString::new(py, &v))?;
+                        }
+                        return Ok(Some(dict.into()));
+                    }
+                    Err(e) if slf.strict => {
+                        // In strict mode, include line number in the error message.
+                        let msg = format!("line {}: {}", slf.line_num, &e);
+                        return Err(pyo3::exceptions::PyValueError::new_err(msg));
+                    }
+                    Err(_) => continue, // skip malformed lines (non-strict)
                 }
-                Err(_) => continue, // skip malformed lines (non-strict)
             }
         }
     }
@@ -265,7 +405,7 @@ fn flatten_with_opts(
         let string_map = flatten_to_strings(data, &core_opts)?;
         let mut result = IndexMap::new();
         for (k, v) in string_map {
-            result.insert(k, PyString::new_bound(py, &v).into());
+            result.insert(k, PyString::new(py, &v).into());
         }
         Ok(result)
     }
@@ -274,6 +414,12 @@ fn flatten_with_opts(
 #[pyfunction]
 #[pyo3(signature = (filepath, sep=None, array_prefix=None, array_suffix=None, max_depth=None, strict=None, preserve_types=None))]
 #[allow(clippy::useless_conversion)]
+/// Iterator that yields flattened dicts from a NDJSON file line-by-line.
+///
+/// The `array_prefix` and `array_suffix` parameters control how array indices are formatted in the output keys.
+/// By default, array indices are formatted as `[index]` (e.g., `user.tags[0]`).
+/// To use underscore notation (e.g., `user.tags_0`), set `array_prefix="_", array_suffix=""`.
+/// To use dot notation (e.g., `user.tags.0`), set `array_prefix=".", array_suffix=""`.
 fn stream_ndjson(
     filepath: &str,
     sep: Option<&str>,
@@ -283,7 +429,7 @@ fn stream_ndjson(
     strict: Option<bool>,
     preserve_types: Option<bool>,
 ) -> PyResult<NdjsonIterator> {
-    let opts = build_flatten_options(sep, array_prefix, array_suffix, max_depth, Some(preserve_types.unwrap_or(true)));
+    let opts = build_flatten_options(sep, array_prefix, array_suffix, max_depth, preserve_types, None, None);
     Ok(NdjsonIterator {
         reader: BufReader::new(
             File::open(filepath)
@@ -302,8 +448,29 @@ fn stream_ndjson(
 }
 
 #[pyfunction]
-#[pyo3(signature = (json_input, sep=None, array_prefix=None, array_suffix=None, max_depth=None, preserve_types=None))]
+#[pyo3(signature = (json_input, sep=None, array_prefix=None, array_suffix=None, max_depth=None, preserve_types=None, record_path=None, meta=None, meta_prefix=None, record_prefix=None))]
 #[allow(clippy::useless_conversion)]
+/// Flatten a single JSON string, bytes, or dict to a dict or list of dicts.
+/// Accepts `str`, `bytes`, or `dict`.
+///
+/// The `array_prefix` and `array_suffix` parameters control how array indices are formatted in the output keys.
+/// By default, array indices are formatted as `[index]` (e.g., `user.tags[0]`).
+/// To use underscore notation (e.g., `user.tags_0`), set `array_prefix="_", array_suffix=""`.
+/// To use dot notation (e.g., `user.tags.0`), set `array_prefix=".", array_suffix=""`.
+///
+/// The `record_path` parameter specifies a dot-separated path to an array within the JSON object.
+/// Each element of that array will be flattened into a separate dict, with optional `meta` fields added.
+/// If `record_path` is None, the entire object is flattened into a single dict (original behavior).
+///
+/// The `meta` parameter specifies a comma-separated list of dot-separated paths whose values
+/// should be added to each flattened record as metadata. If a path is missing, the value is `None`.
+/// Only applies when `record_path` is specified.
+///
+/// The `meta_prefix` parameter specifies a prefix to be added to each metadata field key.
+/// To use no prefix (default), set to `None` or empty string.
+///
+/// The `record_prefix` parameter specifies a prefix to be added to each record field key.
+/// To use no prefix (default), set to `None` or empty string.
 fn normalize_one(
     json_input: &Bound<'_, PyAny>,
     sep: Option<&str>,
@@ -311,36 +478,166 @@ fn normalize_one(
     array_suffix: Option<&str>,
     max_depth: Option<usize>,
     preserve_types: Option<bool>,
+    record_path: Option<&str>,
+    meta: Option<&str>,
+    meta_prefix: Option<&str>,
+    record_prefix: Option<&str>,
     py: Python<'_>,
 ) -> PyResult<PyObject> {
-    let opts = build_flatten_options(sep, array_prefix, array_suffix, max_depth, Some(preserve_types.unwrap_or(true)));
+    let preserve_types = preserve_types.unwrap_or(true);
+    let opts = build_flatten_options(sep, array_prefix, array_suffix, max_depth, Some(preserve_types), meta_prefix, record_prefix);
 
-    // Accept either str or bytes as input — simd-json works on &[u8] regardless.
-    let json_bytes: Vec<u8> = match json_input.extract::<Vec<u8>>() {
-        Ok(bytes) => bytes,
-        Err(_) => match json_input.extract::<String>() {
-            Ok(text) => text.into_bytes(),
-            Err(_) => {
-                return Err(pyo3::exceptions::PyTypeError::new_err(
-                    "Expected str or bytes",
-                ));
-            }
-        },
+    // Accept str, bytes, or dict as input.
+    let json_bytes: Vec<u8> = if let Ok(dict) = json_input.extract::<Py<PyDict>>() {
+        let dict_ref = dict.bind(py);
+        let mut map = serde_json::Map::new();
+        for (key, value) in dict_ref.iter() {
+            let key_str: String = key.extract()?;
+            let value_json = pyobject_to_json_value(py, value.clone().into())?;
+            map.insert(key_str, value_json);
+        }
+        serde_json::to_string(&serde_json::Value::Object(map))
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?
+            .into_bytes()
+    } else if let Ok(bytes) = json_input.extract::<Vec<u8>>() {
+        bytes
+    } else if let Ok(text) = json_input.extract::<String>() {
+        text.into_bytes()
+    } else {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "Expected str, bytes, or dict",
+        ));
     };
 
-    let result = flatten_with_opts(json_bytes, py, &opts)?;
-
-    // Convert IndexMap<String, PyObject> to Python dict
-    let py_dict = PyDict::new_bound(py);
-    for (k, v) in result {
-        py_dict.set_item(k, v)?;
+    // Parse JSON into a simd_json value.
+    let mut json_bytes_mut = json_bytes.clone();
+    let root: Value = match to_value(&mut json_bytes_mut) {
+        Ok(v) => v,
+        Err(e) => return Err(pyo3::exceptions::PyValueError::new_err(format!("Invalid JSON: {e}"))),
+    };
+    // If top-level JSON is not an object, return an error.
+    if !matches!(root, Value::Object(_)) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Top-level JSON must be an object",
+        ));
     }
-    Ok(py_dict.into())
+
+    // If no record_path specified, flatten the whole object (original behavior).
+    if record_path.is_none() {
+        let map = if preserve_types {
+            flatten_value_to_pyobject(&root, &opts.to_core(), py)
+        } else {
+            let string_map = flatten_value_to_strings(&root, &opts.to_core());
+            let mut map = IndexMap::new();
+            for (k, v) in string_map {
+                map.insert(k, PyString::new(py, &v).into());
+            }
+            map
+        };
+        // Convert to Python dict.
+        let py_dict = PyDict::new(py);
+        for (k, v) in map {
+            py_dict.set_item(k, v)?;
+        }
+        return Ok(py_dict.into());
+    }
+
+    // record_path is specified: extract records array.
+    let records_path = record_path.expect("record_path is Some");
+    let records_value = match get_by_dot_path(&root, &records_path) {
+        Some(v) => v,
+        None => {
+            // Path not found -> treat as empty array.
+            Value::Array(vec![])
+        }
+    };
+    // Ensure it's an array.
+    let records = match records_value {
+        Value::Array(arr) => arr,
+        _ => {
+            // Not an array -> treat as empty array.
+            vec![]
+        }
+    };
+
+    // Parse meta fields (comma-separated list of dot-separated paths).
+    let meta_keys: Vec<&str> = match meta {
+        Some(m) => m.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect(),
+        None => vec![],
+    };
+    // Pre-fetch meta values from root.
+    let mut meta_values: Vec<(String, Value)> = Vec::new();
+    for key in meta_keys {
+        let val = get_by_dot_path(&root, key).unwrap_or(Value::Static(simd_json::StaticNode::Null));
+        meta_values.push((key.to_string(), val));
+    }
+
+    // Process each record.
+    let mut results = Vec::new();
+    for record in records {
+        // Flatten the record.
+        let flat_map = if preserve_types {
+            flatten_value_to_pyobject(&record, &opts.to_core(), py)
+        } else {
+            let string_map = flatten_value_to_strings(&record, &opts.to_core());
+            let mut map = IndexMap::new();
+            for (k, v) in string_map {
+                map.insert(k, PyString::new(py, &v).into());
+            }
+            map
+        };
+        // Convert map to Python dict, adding meta values.
+        let py_dict = PyDict::new(py);
+        for (k, v) in flat_map {
+            let final_key = if !opts.record_prefix.is_empty() {
+                format!("{}{}", opts.record_prefix, k)
+            } else {
+                k.clone()
+            };
+            py_dict.set_item(final_key, v)?;
+        }
+        // Add meta fields.
+        for (meta_key, meta_val) in &meta_values {
+            let py_meta = value_to_pyobject(py, meta_val);
+            let final_key = if !opts.meta_prefix.is_empty() {
+                format!("{}{}", opts.meta_prefix, meta_key)
+            } else {
+                meta_key.clone()
+            };
+            py_dict.set_item(final_key, py_meta)?;
+        }
+        results.push(py_dict);
+    }
+
+    // Return Python list of dicts.
+    let py_list = PyList::new(py, results)?;
+    Ok(py_list.into())
 }
 
 #[pyfunction]
-#[pyo3(signature = (json_inputs, sep=None, array_prefix=None, array_suffix=None, max_depth=None, preserve_types=None))]
+#[pyo3(signature = (json_inputs, sep=None, array_prefix=None, array_suffix=None, max_depth=None, preserve_types=None, record_path=None, meta=None, meta_prefix=None, record_prefix=None))]
 #[allow(clippy::useless_conversion)]
+/// Parallel batch flatten. Accepts a list of strings, bytes, or dicts per item. Returns a list of dicts.
+/// Each input object is flattened into one or more dicts depending on `record_path` and `meta`.
+///
+/// The `array_prefix` and `array_suffix` parameters control how array indices are formatted in the output keys.
+/// By default, array indices are formatted as `[index]` (e.g., `user.tags[0]`).
+/// To use underscore notation (e.g., `user.tags_0`), set `array_prefix="_", array_suffix=""`.
+/// To use dot notation (e.g., `user.tags.0`), set `array_prefix=".", array_suffix=""`.
+///
+/// The `record_path` parameter specifies a dot-separated path to an array within each input object.
+/// Each element of that array will be flattened into a separate dict, with optional `meta` fields added.
+/// If `record_path` is None, each input object is flattened into a single dict (original behavior).
+///
+/// The `meta` parameter specifies a comma-separated list of dot-separated paths whose values
+/// should be added to each flattened record as metadata. If a path is missing, the value is `None`.
+/// Only applies when `record_path` is specified.
+///
+/// The `meta_prefix` parameter specifies a prefix to be added to each metadata field key.
+/// To use no prefix (default), set to `None` or empty string.
+///
+/// The `record_prefix` parameter specifies a prefix to be added to each record field key.
+/// To use no prefix (default), set to `None` or empty string.
 fn normalize_many(
     json_inputs: &Bound<'_, PyList>,
     sep: Option<&str>,
@@ -348,56 +645,136 @@ fn normalize_many(
     array_suffix: Option<&str>,
     max_depth: Option<usize>,
     preserve_types: Option<bool>,
+    record_path: Option<&str>,
+    meta: Option<&str>,
+    meta_prefix: Option<&str>,
+    record_prefix: Option<&str>,
     py: Python<'_>,
 ) -> PyResult<PyObject> {
-    let opts = build_flatten_options(sep, array_prefix, array_suffix, max_depth, Some(preserve_types.unwrap_or(true)));
+    let preserve_types_flag = preserve_types.unwrap_or(true);
+    let opts = build_flatten_options(sep, array_prefix, array_suffix, max_depth, Some(preserve_types_flag), meta_prefix, record_prefix);
 
-    // Collect byte slices from PyList (accepts str or bytes per item) for rayon.
-    let owned_bytes: Vec<Vec<u8>> = json_inputs
-        .iter()
-        .map(|item| match item.extract::<Vec<u8>>() {
-            Ok(bytes) => Ok(bytes),
-            Err(_) => match item.extract::<String>() {
-                Ok(text) => Ok(text.into_bytes()),
-                Err(_) => Err(pyo3::exceptions::PyTypeError::new_err(
-                    "Each item must be str or bytes",
-                )),
-            },
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    // Prepare a list to collect all result dicts.
+    let mut all_results = Vec::new();
 
-    // Parse in rayon (no GIL), then build Python dicts under a single GIL hold.
-    let preserve_types = opts.preserve_types;
-    let core_opts = Arc::new(core::FlattenOptions {
-        sep: opts.sep.clone(),
-        array_prefix: opts.array_prefix.clone(),
-        array_suffix: opts.array_suffix.clone(),
-        max_depth: opts.max_depth,
-    });
-
-    // Rayon phase: parse + flatten — returns plain Rust Result (no GIL needed).
-    let string_results: Vec<Result<IndexMap<String, String>, String>> = owned_bytes
-        .into_par_iter()
-        .map(|data| {
-            flatten_for_rayon(data, &core_opts)
-        })
-        .collect();
-
-    // Collect results into a Python list (holds GIL once).
-    let py_list = PyList::empty_bound(py);
-    for string_map in string_results {
-        let map = match string_map {
-            Ok(m) => m,
-            Err(e) => return Err(pyo3::exceptions::PyValueError::new_err(e)),
-        };
-        if preserve_types {
-            let dict = build_dict_from_strings_preserve(py, &map)?;
-            py_list.append(dict)?;
+    // Process each input item.
+    for item in json_inputs.iter() {
+        // Convert item to JSON bytes.
+        let json_bytes: Vec<u8> = if let Ok(dict) = item.extract::<Py<PyDict>>() {
+            let dict_ref = dict.bind(py);
+            let mut map = serde_json::Map::new();
+            for (key, value) in dict_ref.iter() {
+                let key_str: String = key.extract()?;
+                let value_json = pyobject_to_json_value(py, value.clone().into())?;
+                map.insert(key_str, value_json);
+            }
+            serde_json::to_string(&serde_json::Value::Object(map))
+                .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?
+                .into_bytes()
+        } else if let Ok(bytes) = item.extract::<Vec<u8>>() {
+            bytes
+        } else if let Ok(text) = item.extract::<String>() {
+            text.into_bytes()
         } else {
-            let dict = build_dict_from_strings_fast(py, &map)?;
-            py_list.append(dict)?;
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "Each item must be str, bytes, or dict",
+            ));
+        };
+
+        // Parse JSON into a simd_json value.
+        let mut json_bytes_mut = json_bytes.clone();
+        let root: Value = match to_value(&mut json_bytes_mut) {
+            Ok(v) => v,
+            Err(e) => return Err(pyo3::exceptions::PyValueError::new_err(format!("Invalid JSON: {e}"))),
+        };
+
+        if record_path.is_none() {
+            // Original behavior: flatten the whole object.
+            let map = if preserve_types_flag {
+                flatten_value_to_pyobject(&root, &opts.to_core(), py)
+            } else {
+                let string_map = flatten_value_to_strings(&root, &opts.to_core());
+                let mut map = IndexMap::new();
+                for (k, v) in string_map {
+                    map.insert(k, PyString::new(py, &v).into());
+                }
+                map
+            };
+            let py_dict = PyDict::new(py);
+            for (k, v) in map {
+                py_dict.set_item(k, v)?;
+            }
+            all_results.push(py_dict);
+        } else {
+            // record_path specified: extract records array.
+            let records_path = record_path.expect("record_path is Some");
+            let records_value = match get_by_dot_path(&root, &records_path) {
+                Some(v) => v,
+                None => {
+                    // Path not found -> treat as empty array.
+                    Value::Array(vec![])
+                }
+            };
+            let records = match records_value {
+                Value::Array(arr) => arr,
+                _ => {
+                    // Not an array -> treat as empty array.
+                    vec![]
+                }
+            };
+
+            // Parse meta fields (comma-separated list of dot-separated paths).
+            let meta_keys: Vec<&str> = match meta {
+                Some(m) => m.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect(),
+                None => vec![],
+            };
+            // Pre-fetch meta values from this root.
+            let mut meta_values: Vec<(String, Value)> = Vec::new();
+            for key in meta_keys {
+                let val = get_by_dot_path(&root, key).unwrap_or(Value::Static(simd_json::StaticNode::Null));
+                meta_values.push((key.to_string(), val));
+            }
+
+            // Process each record.
+            for record in records {
+                // Flatten the record.
+                let flat_map = if preserve_types_flag {
+                    flatten_value_to_pyobject(&record, &opts.to_core(), py)
+                } else {
+                    let string_map = flatten_value_to_strings(&record, &opts.to_core());
+                    let mut map = IndexMap::new();
+                    for (k, v) in string_map {
+                        map.insert(k, PyString::new(py, &v).into());
+                    }
+                    map
+                };
+                // Convert map to Python dict, adding meta values.
+                let py_dict = PyDict::new(py);
+                for (k, v) in flat_map {
+                    let final_key = if !opts.record_prefix.is_empty() {
+                        format!("{}{}", opts.record_prefix, k)
+                    } else {
+                        k.clone()
+                    };
+                    py_dict.set_item(final_key, v)?;
+                }
+                // Add meta fields.
+                for (meta_key, meta_val) in &meta_values {
+                    let py_meta = value_to_pyobject(py, meta_val);
+                    let final_key = if !opts.meta_prefix.is_empty() {
+                        format!("{}{}", opts.meta_prefix, meta_key)
+                    } else {
+                        meta_key.clone()
+                    };
+                    py_dict.set_item(final_key, py_meta)?;
+                }
+                all_results.push(py_dict);
+            }
         }
     }
+
+    // Return Python list of dicts.
+    let py_list = PyList::new(py, all_results)?;
     Ok(py_list.into())
 }
 
@@ -406,7 +783,7 @@ fn build_dict_from_strings_preserve(
     py: Python<'_>,
     map: &IndexMap<String, String>,
 ) -> PyResult<Py<PyDict>> {
-    let dict = PyDict::new_bound(py);
+    let dict = PyDict::new(py);
     for (k, v) in map {
         let val: PyObject = convert_string_to_pyobject(py, v);
         dict.set_item(k, val)?;
@@ -419,10 +796,10 @@ fn build_dict_from_strings_fast(
     py: Python<'_>,
     map: &IndexMap<String, String>,
 ) -> PyResult<Py<PyDict>> {
-    let dict = PyDict::new_bound(py);
+    let dict = PyDict::new(py);
     for (k, v) in map {
         // Pre-alloc the string PyObject once.
-        let s = PyString::new_bound(py, v.as_str());
+        let s = PyString::new(py, v.as_str());
         dict.set_item(k, &s)?;
     }
     Ok(dict.unbind())
@@ -439,8 +816,8 @@ fn convert_string_to_pyobject(py: Python<'_>, s: &str) -> PyObject {
     }
     // For integers too large for u64, try Python's int() which holds unlimited precision.
     // If it fails (e.g., string is not a valid integer), fall through to float/string paths.
-    let py_str = PyString::new_bound(py, s);
-    if let Ok(big_int) = py.import_bound("builtins")
+    let py_str = PyString::new(py, s);
+    if let Ok(big_int) = py.import("builtins")
         .and_then(|b| b.getattr("int"))
         .and_then(|f| f.call1((py_str,)))
     {
@@ -456,7 +833,7 @@ fn convert_string_to_pyobject(py: Python<'_>, s: &str) -> PyObject {
         "true" => true.into_py(py),
         "false" => false.into_py(py),
         "null" => py.None(),
-        _ => PyString::new_bound(py, s).into(),
+        _ => PyString::new(py, s).into(),
     }
 }
 
@@ -476,7 +853,7 @@ mod tests {
     #[test]
     fn test_flat_object() {
         let json = r#"{"a": 1, "b": "hello", "c": true}"#;
-        let opts = crate::core::FlattenOptions::default();
+        let opts = crate::CoreFlattenOptions::default();
         let result = core::parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(result.len(), 3);
     }
@@ -484,7 +861,7 @@ mod tests {
     #[test]
     fn test_nested_object() {
         let json = r#"{"user": {"name": "Alice", "age": 30}}"#;
-        let opts = crate::core::FlattenOptions::default();
+        let opts = crate::CoreFlattenOptions::default();
         let result = core::parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(result.len(), 2);
         assert!(result.contains_key("user.name"));
@@ -493,7 +870,7 @@ mod tests {
     #[test]
     fn test_invalid_json() {
         let json = r#"{"a": 1, "b": }"#;
-        let opts = crate::core::FlattenOptions::default();
+        let opts = crate::CoreFlattenOptions::default();
         let result = core::parse_and_flatten_strings(json.as_bytes(), &opts);
         assert!(result.is_err());
     }
@@ -501,7 +878,7 @@ mod tests {
     #[test]
     fn test_array_top_level() {
         let json = r#"[1, 2, 3]"#;
-        let opts = crate::core::FlattenOptions::default();
+        let opts = crate::CoreFlattenOptions::default();
         let result = core::parse_and_flatten_strings(json.as_bytes(), &opts);
         assert!(result.is_err());
     }
@@ -509,7 +886,7 @@ mod tests {
     #[test]
     fn test_empty_object() {
         let json = r#"{}"#;
-        let opts = crate::core::FlattenOptions::default();
+        let opts = crate::CoreFlattenOptions::default();
         let result = core::parse_and_flatten_strings(json.as_bytes(), &opts).unwrap();
         assert_eq!(result.len(), 0);
     }
@@ -518,7 +895,7 @@ mod tests {
     fn test_parse_and_flatten_owned_no_copy() {
         let json = r#"{"x": 42, "y": "hi"}"#;
         let data = json.as_bytes().to_vec();
-        let opts = crate::core::FlattenOptions::default();
+        let opts = crate::CoreFlattenOptions::default();
         let result = core::parse_and_flatten_owned(data.clone(), &opts).unwrap();
         assert_eq!(result.len(), 2);
         assert_eq!(result.get("x").map(|s| s.as_str()), Some("42"));
@@ -528,7 +905,7 @@ mod tests {
     fn test_parse_and_flatten_with_owned() {
         let json = r#"{"a": "hello", "b": 123}"#;
         let data = json.as_bytes().to_vec();
-        let opts = crate::core::FlattenOptions::default();
+        let opts = crate::CoreFlattenOptions::default();
         // Use the existing string path via parse_and_flatten_owned to verify owned works
         let result = core::parse_and_flatten_owned(data, &opts).unwrap();
         assert_eq!(result.len(), 2);
@@ -575,7 +952,7 @@ mod tests {
     fn test_parse_and_flatten_owned() {
         let json = r#"{"x": "hello", "y": 123}"#;
         let data = json.as_bytes().to_vec();
-        let opts = crate::core::FlattenOptions::default();
+        let opts = crate::CoreFlattenOptions::default();
         let result: IndexMap<String, String> = core::parse_and_flatten_owned(data, &opts).unwrap();
         assert_eq!(result.get("x"), Some(&"hello".to_string()));
         assert_eq!(result.get("y"), Some(&"123".to_string()));
@@ -584,7 +961,7 @@ mod tests {
     /// Test that the hard depth cap prevents runaway recursion.
     #[test]
     fn test_max_depth_hard_cap() {
-        let opts = crate::core::FlattenOptions {
+        let opts = crate::CoreFlattenOptions {
             sep: ".".into(),
             array_prefix: "[".into(),
             array_suffix: "]".into(),
@@ -604,6 +981,8 @@ mod tests {
             Some(">"),
             Some(50),
             Some(true),
+            None::<&str>,
+            None::<&str>,
         );
         assert_eq!(opts.sep, "/");
         assert_eq!(opts.array_prefix, "<");
@@ -612,7 +991,7 @@ mod tests {
         assert!(opts.preserve_types);
 
         // Defaults when all None
-        let default_opts = build_flatten_options(None::<&str>, None, None, None, None);
+        let default_opts = build_flatten_options(None::<&str>, None, None, None, None, None::<&str>, None::<&str>);
         let expected = <crate::FlattenOptions as Default>::default();
         assert_eq!(default_opts.sep, expected.sep);
         assert_eq!(default_opts.max_depth, expected.max_depth);

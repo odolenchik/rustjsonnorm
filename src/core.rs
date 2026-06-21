@@ -1181,4 +1181,14 @@ mod tests {
 
         assert_eq!(result_slice, result_owned);
     }
+
+    #[test]
+    fn proptest_fuzz_parse_and_flatten_strings() {
+        use proptest::prelude::*;
+        use proptest::collection::vec;
+        proptest!(|(data in vec(any::<u8>(), 0..100))| {
+            let opts = FlattenOptions::default();
+            let _ = parse_and_flatten_strings(&data, &opts);
+        });
+    }
 }

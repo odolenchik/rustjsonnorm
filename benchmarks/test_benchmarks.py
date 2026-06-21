@@ -562,6 +562,7 @@ def test_normalize_many_unicode_multithread(benchmark, unicode_heavy_data):
 
 
 # ---------------------------------------------------------------------------
+  
 # Helper function for stream_ndjson
 # ---------------------------------------------------------------------------
 

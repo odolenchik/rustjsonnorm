@@ -55,3 +55,26 @@ jobs:
           pip install "$WHEEL"
       - name: Run tests with coverage
         run: pytest tests/ --ignore=tests/test_correctness.py --cov rustjsonnorm --cov-report=term-missing && pytest tests/test_correctness.py::test_correctness_single_flat tests/test_correctness.py::test_correctness_single_nested_deep tests/test_correctness.py::test_stream_malformed -v
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust stable
+        uses: actions-rs/toolchain@v1
+        with:
+          toolchain: stable
+          override: true
+          components: clippy
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Run cargo audit
+        run: cargo audit
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install safety
+        run: pip install safety
+      - name: Run safety check
+        run: safety check --full-report

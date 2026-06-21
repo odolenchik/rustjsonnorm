@@ -124,6 +124,44 @@ def generate_single_object_tests(output_dir: str):
     print(f"Generated 4 single-object test files in {output_dir}")
 
 
+def generate_large_single_object(output_dir: str, target_mb: int = 10):
+    """Generate a single large JSON object (~target_mb MB) for stress testing."""
+    os.makedirs(output_dir, exist_ok=True)
+    # We'll create an object with a single huge string field to reach roughly target size.
+    # Each char in JSON string takes 1 byte (if ASCII) plus quotes and field name.
+    # Approx: field name "data": plus quotes, colon, comma, plus string length*2 (since JSON string escapes? we use ascii).
+    # We'll just build a string of 'x' repeated.
+    approx_overhead = 20  # for "data":""
+    needed_chars = target_mb * 1024 * 1024 - approx_overhead
+    if needed_chars < 0:
+        needed_chars = 1
+    huge_str = "x" * int(needed_chars)
+    obj = {"data": huge_str}
+    path = os.path.join(output_dir, "large_single.json")
+    with open(path, "w") as f:
+        json.dump(obj, f)
+    size_mb = os.path.getsize(path) / (1024 * 1024)
+    print(f"Generated large_single.json: {size_mb:.2f} MB")
+
+
+def generate_deep_chain_object(output_dir: str, depth: int = 250):
+    """Generate a deeply nested JSON object (chain) for depth limit testing."""
+    os.makedirs(output_dir, exist_ok=True)
+    obj = {}
+    current = obj
+    for i in range(depth):
+        # each level is an object with a single key pointing to next level
+        key = f"level{i}"
+        current[key] = {}
+        current = current[key]
+    # leaf value
+    current["leaf"] = "ok"
+    path = os.path.join(output_dir, f"deep_chain_{depth}.json")
+    with open(path, "w") as f:
+        json.dump(obj, f)
+    print(f"Generated deep chain JSON with depth {depth}: {path}")
+
+
 def generate_batch_datasets(output_dir: str):
     """Generate batch NDJSON datasets for normalize_many benchmark."""
     os.makedirs(output_dir, exist_ok=True)
@@ -173,7 +211,6 @@ def generate_corrupt_stream(output_dir: str, total_lines: int = 50_000):
     for _ in range(bad_count):
         lines.append(random.choice(bad_templates))
 
-    # Shuffle but keep roughly 2% corruption rate distributed evenly
     random.shuffle(lines)
     with open(path, "w") as f:
         for line in lines:
@@ -364,6 +401,8 @@ if __name__ == "__main__":
     random.seed(42)
 
     generate_single_object_tests(output_dir)
+    generate_large_single_object(output_dir, target_mb=10)
+    generate_deep_chain_object(output_dir, depth=250)
     generate_batch_datasets(output_dir)
     generate_corrupt_stream(output_dir)
     generate_extra_fixtures(output_dir)
